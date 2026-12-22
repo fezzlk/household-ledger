@@ -42,4 +42,9 @@ export class FirestoreStore implements LedgerStore {
     batch.set(this.db.doc('ledgerSessions/'+hash),{expires});await batch.commit();
   }
   async deleteSession(hash: string) {await this.db.doc('ledgerSessions/'+hash).delete();}
+  async getIngestHash() {const s=await this.db.doc('ledgerPrivate/ingest').get();return s.exists?String(s.get('hash')):undefined;}
+  async setIngestHash(hash: string | undefined) {
+    const doc=this.db.doc('ledgerPrivate/ingest');
+    if(hash) await doc.set({hash}); else await doc.delete();
+  }
 }

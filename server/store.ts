@@ -12,6 +12,8 @@ export interface LedgerStore {
   hasSession(hash: string): Promise<boolean>;
   putSession(hash: string, expires: number): Promise<void>;
   deleteSession(hash: string): Promise<void>;
+  getIngestHash(): Promise<string | undefined>;
+  setIngestHash(hash: string | undefined): Promise<void>;
 }
 export function nextState(state: Ledger, revision: number, command: unknown) {
   if(state.revision !== revision) throw new RevisionConflict();

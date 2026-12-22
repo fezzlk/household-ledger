@@ -35,6 +35,7 @@ import {
   monthOffset,
   newId,
   today,
+  canVoid,
   type Account,
   type Bill,
   type Command,
@@ -87,6 +88,45 @@ async function api(path: string, body?: unknown) {
   const result = await response.json();
   if (!response.ok) throw new Error(result.error ?? "接続できませんでした");
   return result;
+}
+function IngestToken({ onError }: { onError: (message: string) => void }) {
+  const [issued, setIssued] = useState(false),
+    [token, setToken] = useState("");
+  useEffect(() => {
+    api("ingest-token")
+      .then((r) => setIssued(r.issued))
+      .catch((e: Error) => onError(e.message));
+  }, []);
+  async function change(action: "issue" | "revoke") {
+    try {
+      const r = await api("ingest-token", { action });
+      setIssued(r.issued);
+      setToken(r.token ?? "");
+    } catch (e) {
+      onError((e as Error).message);
+    }
+  }
+  return (
+    <div>
+      <p className="muted">
+        カード利用通知の取込用トークン: {issued ? "発行済み" : "未発行"}
+        。このトークンではカードの購入の追加だけができます。
+      </p>
+      <div className="data-actions">
+        <button onClick={() => void change("issue")}>
+          {issued ? "再発行（古いものは無効）" : "トークンを発行"}
+        </button>
+        {issued && (
+          <button onClick={() => void change("revoke")}>無効にする</button>
+        )}
+      </div>
+      {token && (
+        <p className="muted" style={{ wordBreak: "break-all" }}>
+          この画面でだけ表示します: <code>{token}</code>
+        </p>
+      )}
+    </div>
+  );
 }
 function AccountIcon({
   type,
@@ -811,7 +851,7 @@ function App() {
               {visibleEntries.map((e) => (
                 <div key={e.id}>
                   <EntryRow entry={e} state={state} />
-                  {!e.sourceKey && (
+                  {canVoid(e) && (
                     <div className="classify-row">
                       <button
                         disabled={busy}
@@ -1102,11 +1142,12 @@ function App() {
               <section className="panel">
                 <div className="section-heading">
                   <h2>連携とデータ</h2>
-                  <span className="badge amber">自動連携は未接続</span>
+                  <span className="badge amber">銀行・PayPayは未接続</span>
                 </div>
                 <p className="muted">
                   楽天の分割変更・銀行・PayPayの自動取得は調査中です。更新ボタンで取得できる状態にはなっていません。
                 </p>
+                <IngestToken onError={setError} />
                 <div className="data-actions">
                   <a className="button" href="/api/export" download>
                     <Download size={17} />

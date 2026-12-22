@@ -103,6 +103,17 @@ export const categories = [
   "その他",
 ];
 export const newId = () => crypto.randomUUID();
+export const cardNoticeSchema = z.object({
+  externalId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/),
+  date,
+  description: text,
+  amount,
+});
+export type CardNotice = z.infer<typeof cardNoticeSchema>;
+export const cardNoticeKey = (externalId: string) => `rakuten:${externalId}`;
+// Card notices come from mail, so a duplicate of a hand-entered purchase must stay removable.
+export const canVoid = (e: { sourceKey?: string }) =>
+  !e.sourceKey || e.sourceKey.startsWith("rakuten:");
 export function today() {
   return new Intl.DateTimeFormat("sv-SE", { timeZone: "Asia/Tokyo" }).format(
     new Date(),
@@ -308,6 +319,11 @@ export const commandSchema = z.discriminatedUnion("type", [
     csv: z.string().min(1).max(1_000_000),
   }),
   z.object({ type: z.literal("merge-backup"), data: stateSchema }),
+  z.object({
+    type: z.literal("card-notices"),
+    accountId: id,
+    notices: z.array(cardNoticeSchema).min(1).max(100),
+  }),
 ]);
 export type Command = z.infer<typeof commandSchema>;
 
@@ -347,7 +363,7 @@ export function applyCommand(input: Ledger, raw: unknown): Ledger {
     case "restore-entry": {
       const entry = s.entries.find((e) => e.id === command.entryId);
       if (!entry) throw new Error("明細が見つかりません");
-      if (entry.sourceKey)
+      if (!canVoid(entry))
         throw new Error("取得元のある明細は元データを確認して訂正してください");
       const group = entry.paymentGroupId
         ? s.entries.filter((e) => e.paymentGroupId === entry.paymentGroupId)
@@ -439,6 +455,26 @@ export function applyCommand(input: Ledger, raw: unknown): Ledger {
       if (command.kind === "settlement") {
         if (!command.claimId) throw new Error("精算する立替を選んでください");
         e.allocations = [{ claimId: command.claimId, amount: e.amount }];
+      }
+      break;
+    }
+    case "card-notices": {
+      if (s.accounts.find((a) => a.id === command.accountId)?.type !== "card")
+        throw new Error("カード口座を選択してください");
+      for (const n of command.notices) {
+        const sourceKey = cardNoticeKey(n.externalId);
+        if (s.entries.some((e) => e.sourceKey === sourceKey)) continue;
+        s.entries.push(
+          entrySchema.parse({
+            id: newId(),
+            date: n.date,
+            description: n.description,
+            kind: "expense",
+            amount: n.amount,
+            accountId: command.accountId,
+            sourceKey,
+          }),
+        );
       }
       break;
     }

@@ -12,7 +12,8 @@ export class SqliteStore implements LedgerStore {
     this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;
       CREATE TABLE IF NOT EXISTS owner (id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS ledger (id INTEGER PRIMARY KEY CHECK(id=1), json TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL);`);
+      CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS ingest (id INTEGER PRIMARY KEY CHECK(id=1), hash TEXT NOT NULL);`);
   }
   async getOwner() { return this.db.prepare('SELECT name,salt,hash FROM owner WHERE id=1').get() as Owner|undefined; }
   async setup(owner: Owner, initial: Ledger) {
@@ -45,4 +46,9 @@ export class SqliteStore implements LedgerStore {
     this.db.prepare('INSERT INTO sessions VALUES(?,?)').run(hash,expires);
   }
   async deleteSession(hash: string) {this.db.prepare('DELETE FROM sessions WHERE hash=?').run(hash);}
+  async getIngestHash() {return (this.db.prepare('SELECT hash FROM ingest WHERE id=1').get() as {hash:string}|undefined)?.hash;}
+  async setIngestHash(hash: string | undefined) {
+    if(hash) this.db.prepare('INSERT OR REPLACE INTO ingest VALUES(1,?)').run(hash);
+    else this.db.prepare('DELETE FROM ingest WHERE id=1').run();
+  }
 }

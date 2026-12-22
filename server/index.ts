@@ -12,6 +12,7 @@ import {
   demoState,
   emptyState,
 } from "../shared/domain.js";
+import { ingestCardNotices } from "./ingest.js";
 
 import { createStore, RevisionConflict } from "./store.js";
 import { validBootstrap } from "./bootstrap.js";
@@ -110,6 +111,14 @@ app.post("/api/setup", async (req, res) => {
   await session(res);
   res.json({ ok: true });
 });
+// Mail automation has no browser session. Its token can only add card purchases.
+app.post("/api/ingest/card-notices", async (req, res) => {
+  const token = /^Bearer ([0-9a-f]{64})$/.exec(req.get("authorization") ?? "")?.[1];
+  const expected = await store.getIngestHash();
+  if (!token || !expected || !timingSafeEqual(Buffer.from(digest(token)), Buffer.from(expected)))
+    return res.status(401).json({ error: "取込用トークンを確認してください" });
+  res.json(await ingestCardNotices(store, req.body));
+});
 app.use("/api", async (req, res, next) => {
   if(await authenticated(req)) next(); else res.status(401).json({error:"ログインしてください"});
 });
@@ -130,6 +139,15 @@ app.get("/api/state", async (_req, res) => res.json(await store.getState()));
 app.post("/api/command", async (req, res) => {
   const {revision,command} = z.object({revision:z.number().int(),command:z.unknown()}).parse(req.body);
   res.json(await store.command(revision,command));
+});
+app.get("/api/ingest-token", async (_req, res) =>
+  res.json({ issued: !!(await store.getIngestHash()) }),
+);
+app.post("/api/ingest-token", async (req, res) => {
+  const { action } = z.object({ action: z.enum(["issue", "revoke"]) }).parse(req.body);
+  const token = action === "issue" ? randomBytes(32).toString("hex") : undefined;
+  await store.setIngestHash(token && digest(token));
+  res.json({ issued: !!token, token });
 });
 app.get("/api/export", async (_req, res) => {
   res.setHeader("Content-Disposition", 'attachment; filename="ledger-backup.json"');
