@@ -15,7 +15,7 @@ iPhone向けの個人用家計管理アプリ。本人の支出、カード請�
 
 ## カード利用通知の取込
 
-設定画面で取込用トークンを発行し、`POST /api/ingest/card-notices` へ送ります。ヘッダーは `Authorization: Bearer <トークン>` と `X-Ledger-Request: 1`、本文は `{"notices":[{"externalId":"...","date":"YYYY-MM-DD","description":"利用先","amount":1200}]}` です。カード口座が1つのときだけ取り込めます。同じ `externalId` は二重登録せず、取り消した明細も再登録しません。手入力と同日・同額の場合は登録したうえで `possibleDuplicates` に返します。分類は「その他」固定で、登録後の分類変更と立替の配分は未対応です。メールを読んで送る側は未実装です。
+設定画面で取込用トークンを発行し、`POST /api/ingest/card-notices` へ送ります。ヘッダーは `Authorization: Bearer <トークン>` と `X-Ledger-Request: 1`、本文は `{"notices":[{"externalId":"...","date":"YYYY-MM-DD","description":"利用先","amount":1200}]}` です。カード口座が1つのときだけ取り込めます。同じ `externalId` は二重登録せず、取り消した明細も再登録しません。手入力と同日・同額の場合は登録したうえで `possibleDuplicates` に返します。分類は「その他」固定で、登録後の分類変更と立替の配分は未対応です。楽天カードのメールから送るスクリプトは [scripts/gmail-rakuten](scripts/gmail-rakuten/README.md) にあります。
 
 ## 起動
 
