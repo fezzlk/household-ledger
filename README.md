@@ -15,7 +15,23 @@ iPhone向けの個人用家計管理アプリ。本人の支出、カード請�
 
 ## カード利用通知の取込
 
-設定画面で取込用トークンを発行し、`POST /api/ingest/card-notices` へ送ります。ヘッダーは `Authorization: Bearer <トークン>` と `X-Ledger-Request: 1`、本文は `{"notices":[{"externalId":"...","date":"YYYY-MM-DD","description":"利用先","amount":1200}]}` です。カード口座が1つのときだけ取り込めます。同じ `externalId` は二重登録せず、取り消した明細も再登録しません。手入力と同日・同額の場合は登録したうえで `possibleDuplicates` に返します。分類は「その他」固定で、登録後の分類変更と立替の配分は未対応です。楽天カードのメールから送るスクリプトは [scripts/gmail-rakuten](scripts/gmail-rakuten/README.md) にあります。
+設定画面で取込用トークンを発行し、`POST /api/ingest/card-notices` へ送ります。ヘッダーは `Authorization: Bearer <トークン>` と `X-Ledger-Request: 1`、本文は `{"notices":[{"externalId":"...","date":"YYYY-MM-DD","description":"利用先","amount":1200}]}` です。カード口座が1つのときだけ取り込めます。同じ `externalId` は二重登録せず、取り消した明細も再登録しません。手入力と同日・同額の場合は登録したうえで `possibleDuplicates` に返します。分類は「その他」固定です。登録後の分類はAIチャットから変更できます。立替の配分は未対応です。楽天カードのメールから送るスクリプトは [scripts/gmail-rakuten](scripts/gmail-rakuten/README.md) にあります。
+
+## AIチャットからの操作（MCP）
+
+ClaudeやCodexとの会話で、明細の登録・検索・変更・取り消し・集計ができます。接続先は `https://<アプリのURL>/mcp`、認証は設定画面で発行する「AI連携用トークン」です（`Authorization: Bearer <トークン>`）。カード取込用のトークンとは別で、互いの入口には使えません。
+
+| ツール | 内容 |
+|---|---|
+| `get_overview` | 今日の日付、口座と残高、分類、未回収の立替、今月の収支 |
+| `search_entries` / `get_stats` | 明細の検索 / 分類・月・内容・口座ごとの集計と期間比較 |
+| `add_entries` | 支出・収入・口座間移動・立替・回収の登録。すぐに反映 |
+| `update_entries` / `void_entries` / `restore_entries` | 変更 / 取り消し / 復元。1回目は内容と確認コードを返すだけで、コードを付けた2回目に反映 |
+
+- Claude: Web版の設定でカスタムコネクタを追加し、認証にAPIキー（`Authorization: Bearer`）を選んでトークンを入れます。変更・取り消しのツールは「常に許可」にしないでください。サーバーは内容を一度返すことまでは強制しますが、本人が見たかどうかは判定できません。
+- Codex: `codex mcp add kurashi-tsucho --url <アプリのURL>/mcp --bearer-token-env-var KURASHI_MCP_TOKEN`。トークンは設定ファイルに書かず、キーチェーンなどから環境変数に渡します。
+
+カード払いは自動取込と二重になるため、明示しない限り登録を断ります。自動取込・CSVの明細で変更できるのは内容と分類だけです（未分類の明細は種類も決められます）。完全な削除、口座の追加・変更、バックアップ、トークンの操作はできません。会話で扱った家計の内容は、利用するAIの提供元に送られます。トークンが漏れたときは、設定画面で無効にしてください。
 
 ## 起動
 

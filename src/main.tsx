@@ -89,17 +89,27 @@ async function api(path: string, body?: unknown) {
   if (!response.ok) throw new Error(result.error ?? "接続できませんでした");
   return result;
 }
-function IngestToken({ onError }: { onError: (message: string) => void }) {
+function AccessToken({
+  kind,
+  label,
+  note,
+  onError,
+}: {
+  kind: "ingest" | "mcp";
+  label: string;
+  note: string;
+  onError: (message: string) => void;
+}) {
   const [issued, setIssued] = useState(false),
     [token, setToken] = useState("");
   useEffect(() => {
-    api("ingest-token")
+    api(`${kind}-token`)
       .then((r) => setIssued(r.issued))
       .catch((e: Error) => onError(e.message));
   }, []);
   async function change(action: "issue" | "revoke") {
     try {
-      const r = await api("ingest-token", { action });
+      const r = await api(`${kind}-token`, { action });
       setIssued(r.issued);
       setToken(r.token ?? "");
     } catch (e) {
@@ -109,8 +119,7 @@ function IngestToken({ onError }: { onError: (message: string) => void }) {
   return (
     <div>
       <p className="muted">
-        カード利用通知の取込用トークン: {issued ? "発行済み" : "未発行"}
-        。このトークンではカードの購入の追加だけができます。
+        {label}: {issued ? "発行済み" : "未発行"}。{note}
       </p>
       <div className="data-actions">
         <button onClick={() => void change("issue")}>
@@ -1147,7 +1156,18 @@ function App() {
                 <p className="muted">
                   楽天の分割変更・銀行・PayPayの自動取得は調査中です。更新ボタンで取得できる状態にはなっていません。
                 </p>
-                <IngestToken onError={setError} />
+                <AccessToken
+                  kind="ingest"
+                  label="カード利用通知の取込用トークン"
+                  note="このトークンではカードの購入の追加だけができます。"
+                  onError={setError}
+                />
+                <AccessToken
+                  kind="mcp"
+                  label="AI連携用トークン（Claude・Codex）"
+                  note="このトークンでは家計の参照と、明細の登録・変更・取り消しができます。漏れたときは無効にしてください。"
+                  onError={setError}
+                />
                 <div className="data-actions">
                   <a className="button" href="/api/export" download>
                     <Download size={17} />

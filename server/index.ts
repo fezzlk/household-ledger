@@ -13,8 +13,10 @@ import {
   emptyState,
 } from "../shared/domain.js";
 import { ingestCardNotices } from "./ingest.js";
+import { toNodeHandler } from "@modelcontextprotocol/node";
+import { ledgerMcpHandler } from "./mcp.js";
 
-import { createStore, RevisionConflict } from "./store.js";
+import { createStore, RevisionConflict, type TokenKind } from "./store.js";
 import { validBootstrap } from "./bootstrap.js";
 const store = await createStore();
 const cloud = store.kind === "firestore";
@@ -111,14 +113,27 @@ app.post("/api/setup", async (req, res) => {
   await session(res);
   res.json({ ok: true });
 });
+async function validToken(req: express.Request, kind: TokenKind) {
+  const token = /^Bearer ([0-9a-f]{64})$/i.exec(req.get("authorization") ?? "")?.[1];
+  const expected = await store.getTokenHash(kind);
+  return !!token && !!expected && timingSafeEqual(Buffer.from(digest(token)), Buffer.from(expected));
+}
 // Mail automation has no browser session. Its token can only add card purchases.
 app.post("/api/ingest/card-notices", async (req, res) => {
-  const token = /^Bearer ([0-9a-f]{64})$/.exec(req.get("authorization") ?? "")?.[1];
-  const expected = await store.getIngestHash();
-  if (!token || !expected || !timingSafeEqual(Buffer.from(digest(token)), Buffer.from(expected)))
+  if (!(await validToken(req, "ingest")))
     return res.status(401).json({ error: "取込用トークンを確認してください" });
   res.json(await ingestCardNotices(store, req.body));
 });
+// AI chat connection (MCP). Its token can read the ledger and add, edit or void entries.
+const mcp = toNodeHandler(ledgerMcpHandler(store));
+app.all("/mcp", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  if (!(await validToken(req, "mcp")))
+    return res.status(401).json({ error: "AI連携用トークンを確認してください" });
+  await mcp(req, res, req.body);
+});
+// Clients probe here for sign-in settings; the app page must not answer.
+app.use("/.well-known", (_req, res) => res.status(404).json({ error: "ありません" }));
 app.use("/api", async (req, res, next) => {
   if(await authenticated(req)) next(); else res.status(401).json({error:"ログインしてください"});
 });
@@ -140,15 +155,17 @@ app.post("/api/command", async (req, res) => {
   const {revision,command} = z.object({revision:z.number().int(),command:z.unknown()}).parse(req.body);
   res.json(await store.command(revision,command));
 });
-app.get("/api/ingest-token", async (_req, res) =>
-  res.json({ issued: !!(await store.getIngestHash()) }),
-);
-app.post("/api/ingest-token", async (req, res) => {
-  const { action } = z.object({ action: z.enum(["issue", "revoke"]) }).parse(req.body);
-  const token = action === "issue" ? randomBytes(32).toString("hex") : undefined;
-  await store.setIngestHash(token && digest(token));
-  res.json({ issued: !!token, token });
-});
+for (const kind of ["ingest", "mcp"] as const) {
+  app.get(`/api/${kind}-token`, async (_req, res) =>
+    res.json({ issued: !!(await store.getTokenHash(kind)) }),
+  );
+  app.post(`/api/${kind}-token`, async (req, res) => {
+    const { action } = z.object({ action: z.enum(["issue", "revoke"]) }).parse(req.body);
+    const token = action === "issue" ? randomBytes(32).toString("hex") : undefined;
+    await store.setTokenHash(kind, token && digest(token));
+    res.json({ issued: !!token, token });
+  });
+}
 app.get("/api/export", async (_req, res) => {
   res.setHeader("Content-Disposition", 'attachment; filename="ledger-backup.json"');
   res.type("application/json").send(JSON.stringify(await store.getState()));

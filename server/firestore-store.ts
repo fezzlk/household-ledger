@@ -1,6 +1,6 @@
 import { Firestore } from '@google-cloud/firestore';
 import { validateState, type Ledger } from '../shared/domain.js';
-import { nextState, type LedgerStore, type Owner } from './store.js';
+import { nextState, type LedgerStore, type Owner, type TokenKind } from './store.js';
 
 export const MAX_STATE_BYTES=800_000;
 export function encodeState(state: Ledger) {
@@ -42,9 +42,9 @@ export class FirestoreStore implements LedgerStore {
     batch.set(this.db.doc('ledgerSessions/'+hash),{expires});await batch.commit();
   }
   async deleteSession(hash: string) {await this.db.doc('ledgerSessions/'+hash).delete();}
-  async getIngestHash() {const s=await this.db.doc('ledgerPrivate/ingest').get();return s.exists?String(s.get('hash')):undefined;}
-  async setIngestHash(hash: string | undefined) {
-    const doc=this.db.doc('ledgerPrivate/ingest');
+  async getTokenHash(kind: TokenKind) {const s=await this.db.doc('ledgerPrivate/'+kind).get();return s.exists?String(s.get('hash')):undefined;}
+  async setTokenHash(kind: TokenKind, hash: string | undefined) {
+    const doc=this.db.doc('ledgerPrivate/'+kind);
     if(hash) await doc.set({hash}); else await doc.delete();
   }
 }
