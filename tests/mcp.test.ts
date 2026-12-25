@@ -125,6 +125,18 @@ test("AIチャットの接続口で、認証・登録・検索・変更・取り
   assert.equal(result.comparison.expense, 0);
   assert.deepEqual(result.period.groups.map((g: { key: string }) => g.key), ["その他", "食費", "日用品"]);
 
+  // Suica top-ups arrive as transfers; meals paid with Suica are the spending
+  revision = (await (await fetch(base + "/api/state", { headers: { Cookie: cookie } })).json()).revision;
+  assert.equal((await post("command", { revision, command: { type: "account", account: { id: "suica", name: "Suica", type: "cash", openingBalance: 500, openingDate: "2026-02-01" } } })).status, 200);
+  notice.notices = [{ externalId: "s1", date: "2026-02-02", description: "モバイル Suica", amount: 10000 }];
+  assert.equal((await sendNotice(ingest)).status, 200);
+  const [charge] = (await call("search_entries", { text: "モバイル" })).entries;
+  assert.deepEqual([charge.kind, charge.account, charge.toAccount], ["transfer", "楽天カード", "Suica"]);
+  await call("add_entries", { entries: [{ ...lunch, date: "2026-02-03", account: "Suica" }] });
+  assert.equal((await call("get_overview")).accounts.find((a: { name: string }) => a.name === "Suica").balance, 9300);
+  assert.equal((await call("get_stats", { from: "2026-02-01", to: "2026-02-28" })).period.expense, 1200);
+  assert.match((await call("add_entries", { entries: [{ kind: "transfer", date: "2026-02-03", description: "手入力", amount: 1, account: "楽天カード", toAccount: "Suica" }] })).error, /移動元/);
+
   assert.ok(!/ランチ|商店|1200/.test(log) && !log.includes(token), "家計の内容とトークンをログに出さない");
   await post("mcp-token", { action: "revoke" });
   assert.equal((await raw(token)).status, 401, "無効化したら使えない");

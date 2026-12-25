@@ -579,6 +579,59 @@ test("自動取込の明細は内容と分類だけ、請求の引き落とし�
   s = applyCommand(s, { type: "pay-bill", billId: "b", fromAccountId: "bank", date: "2026-01-27" });
   assert.throws(() => applyCommand(s, edit(s.entries.at(-1)!.id, { category: "食費" })), /請求/);
 });
+const suica = { id: "suica", name: "Suica", type: "cash", openingBalance: 2000, openingDate: "2026-01-10" };
+const topUp = (externalId: string, date: string, description = "モバイル Suica") => ({
+  type: "card-notices",
+  accountId: "card",
+  notices: [{ externalId, date, description, amount: 10000 }],
+});
+const kindOf = (s: ReturnType<typeof fixture>, id: string) =>
+  s.entries.find((e) => e.sourceKey === "rakuten:" + id)!.kind;
+test("開始日以降のSuicaチャージは移動になり、使った分だけが支出になる", () => {
+  let s = applyCommand(fixture(), { type: "account", account: suica });
+  const of = (id: string) => balance(s, s.accounts.find((a) => a.id === id)!);
+  const [card, spent] = [of("card"), monthly(s, "2026-01").expense];
+  s = applyCommand(s, topUp("a", "2026-01-10"));
+  s = applyCommand(s, topUp("a", "2026-01-10"));
+  const entry = s.entries.at(-1)!;
+  assert.deepEqual([entry.kind, entry.toAccountId], ["transfer", "suica"]);
+  assert.equal(s.entries.filter((e) => e.sourceKey).length, 1);
+  assert.deepEqual([of("card"), of("suica")], [card - 10000, 12000]);
+  assert.equal(monthly(s, "2026-01").expense, spent);
+  const pay = (id: string, amount: number, category: string) => ({
+    type: "entry",
+    entry: { id, date: "2026-01-11", description: id, kind: "expense", amount, accountId: "suica", category },
+  });
+  s = applyCommand(s, pay("ラーメン", 1000, "食費"));
+  s = applyCommand(s, pay("電車代など", of("suica") - 1500, "交通"));
+  assert.equal(of("suica"), 1500);
+  const groups = stats(s, { from: "2026-01-10", to: "2026-01-31", groupBy: "category" }).groups;
+  assert.deepEqual(groups.map((g) => [g.key, g.expense]), [["交通", 9500], ["食費", 1000]]);
+  s = applyCommand(s, { type: "void-entry", entryId: entry.id });
+  assert.equal(of("suica"), -8500);
+  s = applyCommand(s, { type: "restore-entry", entryId: entry.id });
+  assert.equal(of("suica"), 1500);
+  for (const changes of [{ kind: "expense" }, { amount: 1 }, { date: "2026-01-12" }])
+    assert.throws(() => applyCommand(s, edit(entry.id, changes)));
+});
+test("Suica口座を1つに決められないか、対象外の利用なら支出のままにする", () => {
+  const add = (s: ReturnType<typeof fixture>, account: object) => applyCommand(s, { type: "account", account });
+  const one = add(fixture(), suica);
+  assert.equal(kindOf(applyCommand(one, topUp("a", "2026-01-09")), "a"), "expense", "開始日より前");
+  assert.equal(kindOf(applyCommand(one, topUp("a", "2026-01-10", "Suica対応の商店")), "a"), "expense", "別の店");
+  assert.equal(kindOf(applyCommand(one, topUp("a", "2026-01-10", "ﾓﾊﾞｲﾙＳＵＩＣＡ")), "a"), "transfer", "表記ゆれ");
+  assert.equal(kindOf(applyCommand(fixture(), topUp("a", "2026-01-10")), "a"), "expense", "口座なし");
+  const two = add(one, { ...suica, id: "suica2", name: "家族のSuica" });
+  assert.equal(kindOf(applyCommand(two, topUp("a", "2026-01-10")), "a"), "expense", "口座が2つ");
+  const cardOnly = add(fixture(), { id: "view", name: "Suica付きカード", type: "card", openingBalance: 0 });
+  assert.equal(kindOf(applyCommand(cardOnly, topUp("a", "2026-01-10")), "a"), "expense", "カード口座");
+});
+test("手入力では、カードから口座へ移動できない", () => {
+  const s = applyCommand(fixture(), { type: "account", account: suica });
+  const move = { id: "m", date: "2026-01-10", description: "チャージ", kind: "transfer", amount: 1, accountId: "card", toAccountId: "suica" };
+  assert.throws(() => applyCommand(s, { type: "entry", entry: move }), /移動元/);
+  assert.throws(() => applyCommand(s, { type: "entry", entry: { ...move, sourceKey: "rakuten:x" } }), /専用の操作/);
+});
 test("CSVの未分類の明細は、入出金の向きに合う種類にだけ変えられる", () => {
   const s = applyCommand(fixture(), {
     type: "paypay-csv",

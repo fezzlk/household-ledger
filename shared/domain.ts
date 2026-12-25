@@ -233,6 +233,14 @@ export function stats(
       ),
   };
 }
+const foldText = (s: string) => s.normalize("NFKC").toLowerCase();
+// Topping up Suica from the card moves money; what Suica pays for is the spending.
+// Top-ups before the account's opening date stay as spending, because their use was never recorded.
+export function suicaAccountFor(s: Ledger, n: { date: string; description: string }) {
+  if (!/^モバイル\s*suica/.test(foldText(n.description))) return;
+  const found = s.accounts.filter((a) => a.type !== "card" && foldText(a.name).includes("suica"));
+  if (found.length === 1 && (!found[0].openingDate || n.date >= found[0].openingDate)) return found[0];
+}
 export function validateState(input: unknown): Ledger {
   const s = stateSchema.parse(input);
   for (const group of [s.accounts, s.entries, s.bills, s.recurring])
@@ -268,7 +276,10 @@ export function validateState(input: unknown): Ledger {
       (!e.toAccountId ||
         !accounts.has(e.toAccountId) ||
         e.accountId === e.toAccountId ||
-        account.type === "card")
+        // Only an imported top-up may move money out of a card.
+        (account.type === "card" &&
+          (!e.sourceKey?.startsWith("rakuten:") ||
+            accounts.get(e.toAccountId)?.type === "card")))
     )
       throw new Error("移動元と移動先の口座を確認してください");
     if (e.kind !== "transfer" && e.toAccountId)
@@ -578,14 +589,16 @@ export function applyCommand(input: Ledger, raw: unknown): Ledger {
       for (const n of command.notices) {
         const sourceKey = cardNoticeKey(n.externalId);
         if (s.entries.some((e) => e.sourceKey === sourceKey)) continue;
+        const suica = suicaAccountFor(s, n);
         s.entries.push(
           entrySchema.parse({
             id: newId(),
             date: n.date,
             description: n.description,
-            kind: "expense",
+            kind: suica ? "transfer" : "expense",
             amount: n.amount,
             accountId: command.accountId,
+            toAccountId: suica?.id,
             sourceKey,
           }),
         );
