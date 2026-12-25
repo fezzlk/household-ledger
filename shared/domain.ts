@@ -188,6 +188,51 @@ export function monthly(s: Ledger, m: string) {
     .reduce((t, e) => t + e.amount, 0);
   return { expense, income, difference: income - expense };
 }
+export const statsGroups = ["category", "month", "description", "account"] as const;
+// Same counting rules as monthly(): other people's shares, voided entries and transfers are excluded.
+export function stats(
+  s: Ledger,
+  { from, to, groupBy }: { from: string; to: string; groupBy: (typeof statsGroups)[number] },
+) {
+  const accounts = new Map(s.accounts.map((a) => [a.id, a.name]));
+  const inRange = s.entries.filter((e) => !e.voided && e.date >= from && e.date <= to);
+  const groups = new Map<string, { expense: number; income: number; count: number }>();
+  let expense = 0,
+    income = 0;
+  for (const e of inRange) {
+    const spent = e.kind === "expense" || e.kind === "fee";
+    if (!spent && e.kind !== "income") continue;
+    const value = e.amount - e.shares.reduce((a, p) => a + p.amount, 0);
+    const key =
+      groupBy === "month"
+        ? e.date.slice(0, 7)
+        : groupBy === "account"
+          ? accounts.get(e.accountId)!
+          : e[groupBy];
+    const g = groups.get(key) ?? { expense: 0, income: 0, count: 0 };
+    g[spent ? "expense" : "income"] += value;
+    g.count++;
+    groups.set(key, g);
+    if (spent) expense += value;
+    else income += value;
+  }
+  return {
+    from,
+    to,
+    expense,
+    income,
+    difference: income - expense,
+    // Imported entries that have no kind yet are not in the totals.
+    unclassified: inRange.filter((e) => e.kind === "pending").length,
+    groups: [...groups]
+      .map(([key, g]) => ({ key, ...g }))
+      .sort((a, b) =>
+        groupBy === "month"
+          ? a.key.localeCompare(b.key)
+          : b.expense - a.expense || b.income - a.income,
+      ),
+  };
+}
 export function validateState(input: unknown): Ledger {
   const s = stateSchema.parse(input);
   for (const group of [s.accounts, s.entries, s.bills, s.recurring])
@@ -285,6 +330,26 @@ export function validateState(input: unknown): Ledger {
   return s;
 }
 
+export const entryChangesSchema = z
+  .object({
+    date,
+    description: text,
+    amount,
+    category: z.string().trim().min(1).max(40),
+    accountId: id,
+    kind: z.enum(["expense", "income"]),
+  })
+  .partial()
+  .strict();
+export type EntryChanges = z.infer<typeof entryChangesSchema>;
+const entryCommand = z.object({ type: z.literal("entry"), entry: entrySchema });
+const updateEntryCommand = z.object({
+  type: z.literal("update-entry"),
+  entryId: id,
+  changes: entryChangesSchema,
+});
+const voidEntryCommand = z.object({ type: z.literal("void-entry"), entryId: id });
+const restoreEntryCommand = z.object({ type: z.literal("restore-entry"), entryId: id });
 export const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("account"), account: accountSchema }),
   z.object({
@@ -294,9 +359,24 @@ export const commandSchema = z.discriminatedUnion("type", [
     openingBalance,
     openingDate: date.optional(),
   }),
-  z.object({ type: z.literal("entry"), entry: entrySchema }),
-  z.object({ type: z.literal("void-entry"), entryId: id }),
-  z.object({ type: z.literal("restore-entry"), entryId: id }),
+  entryCommand,
+  updateEntryCommand,
+  voidEntryCommand,
+  restoreEntryCommand,
+  z.object({
+    type: z.literal("batch"),
+    commands: z
+      .array(
+        z.discriminatedUnion("type", [
+          entryCommand,
+          updateEntryCommand,
+          voidEntryCommand,
+          restoreEntryCommand,
+        ]),
+      )
+      .min(1)
+      .max(100),
+  }),
   z.object({ type: z.literal("bill"), bill: billSchema }),
   z.object({ type: z.literal("recurring"), recurring: recurringSchema }),
   z.object({
@@ -358,6 +438,40 @@ export function applyCommand(input: Ledger, raw: unknown): Ledger {
         );
       s.entries.push(command.entry);
       break;
+    }
+    case "update-entry": {
+      const e = s.entries.find((e) => e.id === command.entryId);
+      if (!e) throw new Error("明細が見つかりません");
+      const { changes } = command;
+      if (!Object.values(changes).some((v) => v !== undefined))
+        throw new Error("変更する項目がありません");
+      if (e.voided) throw new Error("取り消し済みの明細は、元に戻してから変更してください");
+      if (e.billId || e.paymentGroupId)
+        throw new Error("カード請求の引き落としに紐づく明細は変更できません");
+      // The source (card mail, CSV) stays authoritative for what was paid, when and from where.
+      if (e.sourceKey && (changes.date || changes.amount || changes.accountId))
+        throw new Error("自動取込・CSVの明細は、内容・分類だけ変更できます");
+      if (e.recurringKey && changes.date)
+        throw new Error("定期支払いの日付は変更できません");
+      if (changes.kind && changes.kind !== e.kind) {
+        if (e.kind === "pending") {
+          if ((e.direction === "in") !== (changes.kind === "income"))
+            throw new Error("入出金の方向と分類が一致しません");
+          delete e.direction;
+        } else if (e.sourceKey || (e.kind !== "expense" && e.kind !== "income"))
+          throw new Error("この明細の種類は変更できません");
+      }
+      Object.assign(
+        e,
+        Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)),
+      );
+      break;
+    }
+    case "batch": {
+      let next = s;
+      for (const c of command.commands) next = applyCommand(next, c);
+      next.revision = input.revision + 1;
+      return next;
     }
     case "void-entry":
     case "restore-entry": {

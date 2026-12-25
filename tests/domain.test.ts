@@ -11,6 +11,7 @@ import {
   dueInMonth,
   demoState,
   today,
+  stats,
 } from "../shared/domain.js";
 
 function fixture() {
@@ -537,4 +538,84 @@ test("開始日が未来日の口座は追加できない", () => {
     },
   });
   assert.equal(added.accounts[3].openingDate, today());
+});
+
+const edit = (entryId: string, changes: object) => ({ type: "update-entry", entryId, changes });
+const lunch = {
+  type: "entry",
+  entry: entrySchema.parse({ id: "lunch", date: "2026-01-05", description: "ランチ", kind: "expense", amount: 1200, accountId: "bank" }),
+};
+test("手入力の明細は変更でき、残高と集計に反映される", () => {
+  let s = applyCommand(fixture(), lunch);
+  s = applyCommand(s, edit("lunch", { amount: 900, category: "食費", accountId: "paypay", date: "2026-01-06" }));
+  const e = s.entries.find((e) => e.id === "lunch")!;
+  assert.deepEqual([e.amount, e.category, e.accountId, e.date, e.description], [900, "食費", "paypay", "2026-01-06", "ランチ"]);
+  assert.equal(balance(s, s.accounts[0]), 100000);
+  assert.equal(balance(s, s.accounts[2]), -900);
+  assert.equal(applyCommand(s, edit("lunch", { kind: "income" })).entries.at(-1)!.kind, "income");
+  assert.throws(() => applyCommand(s, edit("lunch", {})), /変更する項目/);
+  assert.throws(() => applyCommand(s, edit("lunch", { voided: true })));
+  assert.throws(() => applyCommand(s, edit("lunch", { accountId: "none" })), /口座/);
+  assert.throws(() => applyCommand(s, edit("ticket", { amount: 8000 })), /立替額/);
+  s = applyCommand(s, { type: "void-entry", entryId: "lunch" });
+  assert.throws(() => applyCommand(s, edit("lunch", { amount: 1 })), /元に戻して/);
+});
+test("自動取込の明細は内容と分類だけ、請求の引き落としは変更できない", () => {
+  let s = applyCommand(fixture(), {
+    type: "card-notices",
+    accountId: "card",
+    notices: [{ externalId: "m1", date: "2026-01-03", description: "商店", amount: 500 }],
+  });
+  const id = s.entries.at(-1)!.id;
+  s = applyCommand(s, edit(id, { category: "食費", description: "スーパー" }));
+  assert.equal(s.entries.at(-1)!.category, "食費");
+  for (const changes of [{ amount: 1 }, { date: "2026-01-04" }, { accountId: "bank" }])
+    assert.throws(() => applyCommand(s, edit(id, changes)), /自動取込/);
+  assert.throws(() => applyCommand(s, edit(id, { kind: "income" })), /種類/);
+  s = applyCommand(s, {
+    type: "bill",
+    bill: { id: "b", cardId: "card", dueDate: "2026-01-27", amount: 500, fee: 0, status: "confirmed", source: "手動", checkedAt: "2026-01-20", description: "1月分" },
+  });
+  s = applyCommand(s, { type: "pay-bill", billId: "b", fromAccountId: "bank", date: "2026-01-27" });
+  assert.throws(() => applyCommand(s, edit(s.entries.at(-1)!.id, { category: "食費" })), /請求/);
+});
+test("CSVの未分類の明細は、入出金の向きに合う種類にだけ変えられる", () => {
+  const s = applyCommand(fixture(), {
+    type: "paypay-csv",
+    accountId: "paypay",
+    csv: "取引日,出金金額（円）,入金金額（円）,取引内容,取引先,取引番号\n2026/01/04 10:00:00,300,-,支払い,店,T1\n",
+  });
+  const id = s.entries.at(-1)!.id;
+  assert.throws(() => applyCommand(s, edit(id, { kind: "income" })), /方向/);
+  const e = applyCommand(s, edit(id, { kind: "expense", category: "食費" })).entries.at(-1)!;
+  assert.deepEqual([e.kind, e.category, e.direction], ["expense", "食費", undefined]);
+});
+test("一括操作は1回の更新として反映し、1件でも失敗したら何も変えない", () => {
+  const s = fixture();
+  const ok = applyCommand(s, { type: "batch", commands: [lunch, edit("lunch", { amount: 700 }), { type: "void-entry", entryId: "ticket" }] });
+  assert.equal(ok.revision, s.revision + 1);
+  assert.equal(ok.entries.find((e) => e.id === "lunch")!.amount, 700);
+  const before = JSON.stringify(s);
+  assert.throws(() => applyCommand(s, { type: "batch", commands: [lunch, edit("none", { amount: 1 })] }), /見つかりません/);
+  assert.equal(JSON.stringify(s), before);
+  assert.throws(() => applyCommand(s, { type: "batch", commands: [{ type: "merge-backup", data: s }] }));
+});
+test("集計は月の収支と同じ数え方になる", () => {
+  let s = applyCommand(fixture(), lunch);
+  const add = (e: object) => (s = applyCommand(s, { type: "entry", entry: entrySchema.parse(e) }));
+  add({ id: "pay", date: "2026-01-25", description: "給与", kind: "income", amount: 5000, accountId: "bank" });
+  add({ id: "move", date: "2026-01-26", description: "チャージ", kind: "transfer", amount: 3000, accountId: "bank", toAccountId: "paypay" });
+  add({ id: "gone", date: "2026-01-26", description: "誤り", kind: "expense", amount: 999, accountId: "bank" });
+  add({ id: "feb", date: "2026-02-01", description: "ランチ", kind: "expense", amount: 800, accountId: "bank" });
+  s = applyCommand(s, { type: "void-entry", entryId: "gone" });
+  s = applyCommand(s, recovery("r1", 4000));
+  for (const groupBy of ["category", "month", "description", "account"] as const) {
+    const jan = stats(s, { from: "2026-01-01", to: "2026-01-31", groupBy });
+    const { expense, income, difference } = monthly(s, "2026-01");
+    assert.deepEqual([jan.expense, jan.income, jan.difference], [expense, income, difference]);
+    assert.equal(jan.groups.reduce((t, g) => t + g.expense, 0), expense);
+  }
+  const both = { from: "2026-01-01", to: "2026-02-28" };
+  assert.deepEqual(stats(s, { ...both, groupBy: "month" }).groups.map((g) => [g.key, g.expense]), [["2026-01", 10200], ["2026-02", 800]]);
+  assert.deepEqual(stats(s, { ...both, groupBy: "description" }).groups.map((g) => [g.key, g.expense, g.count]), [["2人のチケット", 9000, 1], ["ランチ", 2000, 2], ["給与", 0, 1]]);
 });
