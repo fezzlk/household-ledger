@@ -12,6 +12,8 @@ import {
   demoState,
   today,
   stats,
+  recursIn,
+  type Ledger,
 } from "../shared/domain.js";
 
 function fixture() {
@@ -625,6 +627,50 @@ test("Suica口座を1つに決められないか、対象外の利用なら支�
   assert.equal(kindOf(applyCommand(two, topUp("a", "2026-01-10")), "a"), "expense", "口座が2つ");
   const cardOnly = add(fixture(), { id: "view", name: "Suica付きカード", type: "card", openingBalance: 0 });
   assert.equal(kindOf(applyCommand(cardOnly, topUp("a", "2026-01-10")), "a"), "expense", "カード口座");
+});
+const rent: Ledger["recurring"][number] = { id: "rent", name: "家賃", accountId: "bank", amount: 103000, day: 27, category: "住まい" };
+const bill = { id: "b", cardId: "card", dueDate: "2026-01-27", amount: null, fee: null, status: "forecast", source: "手動", checkedAt: "2026-01-20", description: "1月請求" };
+test("定期支払いを変更・削除しても、記録済みの明細は変わらない", () => {
+  let s = applyCommand(fixture(), { type: "recurring", recurring: rent });
+  s = applyCommand(s, { type: "pay-recurring", recurringId: "rent", month: "2026-01" });
+  const recorded = JSON.stringify(s.entries);
+  s = applyCommand(s, { type: "update-recurring", recurringId: "rent", changes: { amount: 105000, day: 31 } });
+  assert.deepEqual([s.recurring[0].amount, s.recurring[0].day, s.recurring[0].name], [105000, 31, "家賃"]);
+  assert.equal(JSON.stringify(s.entries), recorded);
+  assert.throws(() => applyCommand(s, { type: "pay-recurring", recurringId: "rent", month: "2026-01" }), /重複/);
+  assert.throws(() => applyCommand(s, { type: "update-recurring", recurringId: "rent", changes: { accountId: "card" } }), /口座/);
+  s = applyCommand(s, { type: "delete-recurring", recurringId: "rent" });
+  assert.equal(s.recurring.length, 0);
+  assert.equal(JSON.stringify(s.entries), recorded);
+  assert.throws(() => applyCommand(s, { type: "delete-recurring", recurringId: "rent" }), /見つかりません/);
+});
+test("毎年の支払いは、決めた月にだけ記録できる", () => {
+  const yearly = { ...rent, id: "loan", name: "奨学金", amount: 72000, dueMonth: 2 };
+  let s = applyCommand(fixture(), { type: "recurring", recurring: yearly });
+  assert.deepEqual([recursIn(yearly, "2026-02"), recursIn(yearly, "2026-12"), recursIn(rent, "2026-12")], [true, false, true]);
+  assert.throws(() => applyCommand(s, { type: "pay-recurring", recurringId: "loan", month: "2026-01" }), /毎年2月/);
+  assert.equal(applyCommand(s, { type: "pay-recurring", recurringId: "loan", month: "2026-02" }).entries.at(-1)!.amount, 72000);
+  assert.throws(() => applyCommand(s, { type: "pay-recurring", recurringId: "loan", month: "2999-02" }), /未来/);
+  s = applyCommand(s, { type: "update-recurring", recurringId: "loan", changes: { amount: 6000 } });
+  assert.equal(s.recurring[0].dueMonth, 2);
+  s = applyCommand(s, { type: "update-recurring", recurringId: "loan", changes: { dueMonth: null } });
+  assert.equal("dueMonth" in s.recurring[0], false);
+  assert.throws(() => applyCommand(s, { type: "recurring", recurring: { ...yearly, id: "x", dueMonth: 13 } }));
+});
+test("請求は支払いを記録するまで変更でき、明細が紐づいたら削除できない", () => {
+  const pay = { type: "pay-bill", billId: "b", fromAccountId: "bank", date: "2026-01-27" };
+  let s = applyCommand(fixture(), { type: "bill", bill });
+  assert.equal(applyCommand(s, { type: "delete-bill", billId: "b" }).bills.length, 0);
+  assert.throws(() => applyCommand(s, pay), /確定/);
+  assert.throws(() => applyCommand(s, { type: "update-bill", billId: "b", changes: { status: "confirmed" } }), /金額/);
+  s = applyCommand(s, { type: "update-bill", billId: "b", changes: { status: "confirmed", amount: 85000 } });
+  assert.throws(() => applyCommand(s, pay), /手数料/);
+  s = applyCommand(s, { type: "update-bill", billId: "b", changes: { fee: 500 } });
+  s = applyCommand(s, pay);
+  assert.throws(() => applyCommand(s, { type: "update-bill", billId: "b", changes: { amount: 1 } }), /記録済み/);
+  s = applyCommand(s, { type: "void-entry", entryId: s.entries.at(-1)!.id });
+  assert.equal(s.entries.filter((e) => e.billId === "b" && e.voided).length, 2);
+  assert.throws(() => applyCommand(s, { type: "delete-bill", billId: "b" }), /削除できません/);
 });
 test("手入力では、カードから口座へ移動できない", () => {
   const s = applyCommand(fixture(), { type: "account", account: suica });

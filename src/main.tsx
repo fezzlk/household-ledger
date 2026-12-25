@@ -36,6 +36,7 @@ import {
   newId,
   today,
   canVoid,
+  recursIn,
   type Account,
   type Bill,
   type Command,
@@ -272,6 +273,7 @@ function App() {
           name: v("name"),
           amount: n("amount"),
           day: n("day"),
+          dueMonth: n("dueMonth") || undefined,
           accountId: v("accountId"),
           category: v("category"),
         },
@@ -439,6 +441,7 @@ function App() {
     );
   const monthlyBills = state.bills.filter((b) => b.dueDate.startsWith(month));
   const unpaidBills = monthlyBills.filter((b) => !paid(b));
+  const monthlyRecurring = state.recurring.filter((r) => recursIn(r, month));
   const confirmed = unpaidBills
     .filter((b) => b.status === "confirmed")
     .reduce((n, b) => n + (b.amount ?? 0), 0);
@@ -730,7 +733,7 @@ function App() {
                     {unknown && <small>未取得のカード請求があります</small>}
                   </div>
                   {unpaidBills.slice(0, 3).map(billRow)}
-                  {state.recurring.map((r) => (
+                  {monthlyRecurring.map((r) => (
                     <div key={r.id} className="bill-row">
                       <span className="tile-icon beige">
                         <Home size={20} />
@@ -755,7 +758,7 @@ function App() {
                       </div>
                     </div>
                   ))}
-                  {!unpaidBills.length && !state.recurring.length && (
+                  {!unpaidBills.length && !monthlyRecurring.length && (
                     <Empty text="支払予定はまだ登録されていません" />
                   )}
                   <p className="panel-footnote">
@@ -964,7 +967,9 @@ function App() {
                     cards.some((a) => !bills.some((b) => b.cardId === a.id)) ||
                     bills.some((b) => b.amount === null);
                   const knownAmount = bills.reduce((n, b) => n + (b.amount ?? 0), 0) +
-                    state.recurring.reduce((n, r) => n + r.amount, 0);
+                    state.recurring
+                      .filter((r) => recursIn(r, m))
+                      .reduce((n, r) => n + r.amount, 0);
                   return (
                     <div className="panel forecast" key={m}>
                       <span>{Number(m.slice(5))}月の支払予定</span>
@@ -1018,13 +1023,17 @@ function App() {
                             state.accounts.find((a) => a.id === r.accountId)
                               ?.name
                           }{" "}
-                          · 毎月{r.day}日
+                          · {r.dueMonth ? `毎年${r.dueMonth}月` : "毎月"}
+                          {r.day}日
                         </small>
                       </div>
                       <strong>{yen(r.amount)}</strong>
                       <button
                         disabled={
-                          recorded || dueInMonth(month, r.day) > today() || busy
+                          recorded ||
+                          !recursIn(r, month) ||
+                          dueInMonth(month, r.day) > today() ||
+                          busy
                         }
                         onClick={() =>
                           void mutate({
@@ -1366,7 +1375,18 @@ function App() {
                     />
                   </label>
                   <label>
-                    毎月の支払日
+                    繰り返し
+                    <select name="dueMonth">
+                      <option value="">毎月</option>
+                      {Array.from({ length: 12 }, (_, i) => (
+                        <option key={i} value={i + 1}>
+                          毎年{i + 1}月
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    支払日
                     <input
                       name="day"
                       type="number"

@@ -12,7 +12,7 @@ export const date = z
     const d = new Date(v + "T00:00:00Z");
     return !Number.isNaN(d.valueOf()) && d.toISOString().slice(0, 10) === v;
   }, "日付を確認してください");
-const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
+export const month = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/);
 const openingBalance = z
   .number()
   .int()
@@ -76,8 +76,13 @@ export const recurringSchema = z.object({
   name: text,
   amount,
   day: z.number().int().min(1).max(31),
+  // Set only for a yearly payment: the month (1-12) it falls in.
+  dueMonth: z.number().int().min(1).max(12).optional(),
   category: text,
 });
+// Whether the payment falls in the given month (YYYY-MM).
+export const recursIn = (r: { dueMonth?: number }, m: string) =>
+  !r.dueMonth || r.dueMonth === Number(m.slice(5));
 export const stateSchema = z.object({
   version: z.literal(1),
   revision: z.number().int().min(0),
@@ -361,6 +366,46 @@ const updateEntryCommand = z.object({
 });
 const voidEntryCommand = z.object({ type: z.literal("void-entry"), entryId: id });
 const restoreEntryCommand = z.object({ type: z.literal("restore-entry"), entryId: id });
+const recurringCommand = z.object({ type: z.literal("recurring"), recurring: recurringSchema });
+const updateRecurringCommand = z.object({
+  type: z.literal("update-recurring"),
+  recurringId: id,
+  changes: recurringSchema
+    .omit({ id: true })
+    // null turns a yearly payment into a monthly one.
+    .extend({ dueMonth: recurringSchema.shape.dueMonth.unwrap().nullable() })
+    .partial()
+    .strict(),
+});
+const deleteRecurringCommand = z.object({ type: z.literal("delete-recurring"), recurringId: id });
+const payRecurringCommand = z.object({ type: z.literal("pay-recurring"), recurringId: id, month });
+const billCommand = z.object({ type: z.literal("bill"), bill: billSchema });
+const updateBillCommand = z.object({
+  type: z.literal("update-bill"),
+  billId: id,
+  changes: billSchema.omit({ id: true, cardId: true }).partial().strict(),
+});
+const deleteBillCommand = z.object({ type: z.literal("delete-bill"), billId: id });
+const payBillCommand = z.object({
+  type: z.literal("pay-bill"),
+  billId: id,
+  fromAccountId: id,
+  date,
+});
+const editingCommands = [
+  entryCommand,
+  updateEntryCommand,
+  voidEntryCommand,
+  restoreEntryCommand,
+  recurringCommand,
+  updateRecurringCommand,
+  deleteRecurringCommand,
+  payRecurringCommand,
+  billCommand,
+  updateBillCommand,
+  deleteBillCommand,
+  payBillCommand,
+] as const;
 export const commandSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("account"), account: accountSchema }),
   z.object({
@@ -370,33 +415,11 @@ export const commandSchema = z.discriminatedUnion("type", [
     openingBalance,
     openingDate: date.optional(),
   }),
-  entryCommand,
-  updateEntryCommand,
-  voidEntryCommand,
-  restoreEntryCommand,
+  ...editingCommands,
   z.object({
     type: z.literal("batch"),
-    commands: z
-      .array(
-        z.discriminatedUnion("type", [
-          entryCommand,
-          updateEntryCommand,
-          voidEntryCommand,
-          restoreEntryCommand,
-        ]),
-      )
-      .min(1)
-      .max(100),
+    commands: z.array(z.discriminatedUnion("type", editingCommands)).min(1).max(100),
   }),
-  z.object({ type: z.literal("bill"), bill: billSchema }),
-  z.object({ type: z.literal("recurring"), recurring: recurringSchema }),
-  z.object({
-    type: z.literal("pay-bill"),
-    billId: id,
-    fromAccountId: id,
-    date,
-  }),
-  z.object({ type: z.literal("pay-recurring"), recurringId: id, month }),
   z.object({
     type: z.literal("classify"),
     entryId: id,
@@ -502,6 +525,43 @@ export function applyCommand(input: Ledger, raw: unknown): Ledger {
     case "recurring":
       s.recurring.push(command.recurring);
       break;
+    case "update-recurring": {
+      const r = s.recurring.find((r) => r.id === command.recurringId);
+      if (!r) throw new Error("定期支払いが見つかりません");
+      const { dueMonth, ...changes } = command.changes;
+      Object.assign(
+        r,
+        Object.fromEntries(Object.entries(changes).filter(([, v]) => v !== undefined)),
+      );
+      if (dueMonth) r.dueMonth = dueMonth;
+      else if (dueMonth === null) delete r.dueMonth;
+      break;
+    }
+    // Payments already recorded stay as entries.
+    case "delete-recurring":
+      if (!s.recurring.some((r) => r.id === command.recurringId))
+        throw new Error("定期支払いが見つかりません");
+      s.recurring = s.recurring.filter((r) => r.id !== command.recurringId);
+      break;
+    case "update-bill": {
+      const b = s.bills.find((b) => b.id === command.billId);
+      if (!b) throw new Error("請求が見つかりません");
+      if (s.entries.some((e) => !e.voided && e.billId === b.id))
+        throw new Error("支払い記録済みの請求は変更できません。先に支払いの記録を取り消してください");
+      Object.assign(
+        b,
+        Object.fromEntries(Object.entries(command.changes).filter(([, v]) => v !== undefined)),
+      );
+      break;
+    }
+    case "delete-bill":
+      if (!s.bills.some((b) => b.id === command.billId))
+        throw new Error("請求が見つかりません");
+      // Voided payments still point at the bill and can be restored.
+      if (s.entries.some((e) => e.billId === command.billId))
+        throw new Error("支払いを記録したことがある請求は削除できません");
+      s.bills = s.bills.filter((b) => b.id !== command.billId);
+      break;
     case "pay-bill": {
       const b = s.bills.find((b) => b.id === command.billId);
       const from = s.accounts.find((a) => a.id === command.fromAccountId);
@@ -548,6 +608,8 @@ export function applyCommand(input: Ledger, raw: unknown): Ledger {
     case "pay-recurring": {
       const r = s.recurring.find((r) => r.id === command.recurringId);
       if (!r) throw new Error("定期支払いが見つかりません");
+      if (!recursIn(r, command.month))
+        throw new Error(`「${r.name}」は毎年${r.dueMonth}月の支払いです`);
       const paidDate = dueInMonth(command.month, r.day);
       if (paidDate > today())
         throw new Error("未来の定期支払いは支払済みにできません");
