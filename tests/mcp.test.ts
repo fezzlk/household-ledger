@@ -75,7 +75,7 @@ test("AIチャットの接続口で、認証・登録・検索・変更・取り
     return r.isError ? { error: text } : JSON.parse(text);
   };
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((x) => x.name).sort(), ["add_entries", "get_overview", "get_stats", "restore_entries", "search_entries", "update_entries", "void_entries"]);
+  assert.deepEqual(tools.map((x) => x.name).sort(), ["add_entries", "add_schedules", "get_overview", "get_schedule", "get_stats", "record_payments", "restore_entries", "search_entries", "update_entries", "update_schedules", "void_entries"]);
   for (const x of tools) assert.equal(!!x.annotations?.readOnlyHint, /^(get|search)_/.test(x.name), x.name);
 
   const lunch = { kind: "expense", date: "2026-01-05", description: "ランチ", amount: 1200, account: "現金", category: "食費" };
@@ -105,7 +105,7 @@ test("AIチャットの接続口で、認証・登録・検索・変更・取り
   assert.equal((await call("search_entries", { minAmount: 1000, maxAmount: 1000 })).total, 0, "下見では変わらない");
   assert.match((await call("update_entries", { updates: [{ id, amount: 1 }], confirmationCode: review.confirmationCode })).error, /変わりました/);
   assert.equal((await call("update_entries", { updates, confirmationCode: review.confirmationCode })).entries.length, 2);
-  assert.match((await call("update_entries", { updates, confirmationCode: review.confirmationCode })).error, /変わる明細がありません/);
+  assert.match((await call("update_entries", { updates, confirmationCode: review.confirmationCode })).error, /変わるところがありません/);
   assert.match((await call("update_entries", { updates: [{ id: found.entries[0].id, amount: 1 }] })).error, /自動取込/);
 
   // a stale review is refused after someone else edits the entry
@@ -137,7 +137,62 @@ test("AIチャットの接続口で、認証・登録・検索・変更・取り
   assert.equal((await call("get_stats", { from: "2026-02-01", to: "2026-02-28" })).period.expense, 1200);
   assert.match((await call("add_entries", { entries: [{ kind: "transfer", date: "2026-02-03", description: "手入力", amount: 1, account: "楽天カード", toAccount: "Suica" }] })).error, /移動元/);
 
-  assert.ok(!/ランチ|商店|1200/.test(log) && !log.includes(token), "家計の内容とトークンをログに出さない");
+  // rent, yearly payments and the card bill
+  const plan = {
+    recurring: [
+      { name: "家賃", amount: 103000, day: 27, account: "銀行", category: "住まい" },
+      { name: "奨学金", amount: 72000, day: 27, dueMonth: 12, account: "銀行" },
+    ],
+    bills: [{ card: "楽天カード", dueDate: "2026-03-27", amount: 85000, fee: null, status: "forecast" }],
+  };
+  const [rent, loan, bill] = (await call("add_schedules", plan)).added;
+  assert.deepEqual([rent.repeats, loan.repeats, bill.status], ["毎月27日", "毎年12月27日", "forecast"]);
+  assert.match((await call("add_schedules", { recurring: [plan.recurring[0]] })).error, /登録済み/);
+  assert.match((await call("add_schedules", { bills: plan.bills })).error, /登録済み/);
+  assert.match((await call("add_schedules", {})).error, /指定して/);
+  let march = await call("get_schedule", { month: "2026-03" });
+  assert.deepEqual(march.recurring.map((r: { name: string; recorded: boolean; dueDate: string }) => [r.name, r.recorded, r.dueDate]), [["家賃", false, "2026-03-27"]]);
+  assert.deepEqual([march.bills.length, march.otherRecurring[0].name], [1, "奨学金"]);
+  assert.equal((await call("get_schedule", { month: "2026-04" })).overdueBills[0].id, bill.id);
+
+  const bankOf = async () => (await call("get_overview")).accounts.map((a: { name: string; balance: number }) => [a.name, a.balance]);
+  const money = Object.fromEntries(await bankOf());
+  assert.match((await call("record_payments", { payments: [{ id: bill.id, account: "銀行" }] })).error, /確定した請求/);
+  assert.match((await call("record_payments", { payments: [{ id: rent.id }] })).error, /month/);
+  assert.match((await call("record_payments", { payments: [{ id: loan.id, month: "2026-03" }] })).error, /毎年12月/);
+  assert.match((await call("update_schedules", { updates: [{ id: bill.id, day: 3 }] })).error, /day はカード請求/);
+  const fix = [{ id: bill.id, fee: 500, status: "confirmed" }, { id: rent.id, amount: 105000 }];
+  const preview = await call("update_schedules", { updates: fix });
+  assert.deepEqual(preview.changes.map((c: any) => [c.before.amount, c.after.amount]).sort(), [[103000, 105000], [85000, 85000]].sort());
+  assert.equal((await call("get_schedule", { month: "2026-03" })).recurring[0].amount, 103000, "下見では変わらない");
+  assert.match((await call("update_schedules", { updates: [fix[1]], confirmationCode: preview.confirmationCode })).error, /変わりました/);
+  assert.equal((await call("update_schedules", { updates: fix, confirmationCode: preview.confirmationCode })).schedules.length, 2);
+  assert.match((await call("record_payments", { payments: [{ id: bill.id }] })).error, /銀行口座を本人に確認/);
+  const payments = [{ id: rent.id, month: "2026-03" }, { id: bill.id, account: "銀行" }];
+  const recorded = await call("record_payments", { payments });
+  assert.deepEqual(recorded.added.map((e: { kind: string }) => e.kind).sort(), ["expense", "fee", "transfer"]);
+  assert.deepEqual(recorded.possibleDuplicates, []);
+  assert.match((await call("record_payments", { payments: [payments[0]] })).error, /記録済み/);
+  const paid = Object.fromEntries(await bankOf());
+  assert.deepEqual([paid["銀行"] - money["銀行"], paid["楽天カード"] - money["楽天カード"]], [-190000, 84500]);
+  assert.equal((await call("get_stats", { from: "2026-03-01", to: "2026-03-31" })).period.expense, 105500, "請求の移動は支出に数えない");
+  march = await call("get_schedule", { month: "2026-03" });
+  assert.deepEqual([march.recurring[0].recorded, march.bills[0].recorded], [true, true]);
+
+  // undo, record again, and warn about a payment typed by hand
+  const undo = [march.recurring[0].entryId, march.bills[0].entryId];
+  await call("void_entries", { ids: undo, confirmationCode: (await call("void_entries", { ids: undo })).confirmationCode });
+  assert.deepEqual(Object.fromEntries(await bankOf()), money);
+  await call("add_entries", { entries: [{ kind: "expense", date: "2026-03-28", description: "家賃", amount: 105000, account: "銀行", category: "住まい" }] });
+  assert.equal((await call("record_payments", { payments: [payments[0]] })).possibleDuplicates.length, 1);
+  assert.match((await call("update_schedules", { updates: [{ id: bill.id, delete: true }] })).error, /削除できません/);
+  const gone = [{ id: loan.id, delete: true }];
+  const removal = await call("update_schedules", { updates: gone });
+  assert.equal(removal.changes[0].after, null);
+  assert.equal((await call("update_schedules", { updates: gone, confirmationCode: removal.confirmationCode })).schedules[0].deleted, true);
+  assert.deepEqual((await call("get_schedule", { month: "2026-12" })).recurring.map((r: { name: string }) => r.name), ["家賃"]);
+
+  assert.ok(!/ランチ|商店|1200|家賃|奨学金/.test(log) && !log.includes(token), "家計の内容とトークンをログに出さない");
   await post("mcp-token", { action: "revoke" });
   assert.equal((await raw(token)).status, 401, "無効化したら使えない");
 });
